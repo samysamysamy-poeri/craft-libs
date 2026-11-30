@@ -86,7 +86,7 @@ pub enum WriteError {
 /// limits, PDF 1.4 reference Appendix C), 32 from PDF 1.5.
 pub fn max_colorants(version: PdfVersion) -> usize {
     match version {
-        PdfVersion::Pdf14 => 8,
+        PdfVersion::Pdf13 | PdfVersion::Pdf14 => 8,
         _ => DeviceNSpace::MAX_COLORANTS,
     }
 }
