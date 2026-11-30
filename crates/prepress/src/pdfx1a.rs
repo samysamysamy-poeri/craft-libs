@@ -1,7 +1,7 @@
-//! PDF/X-1a:2003: the PDF/X-4 print file flattened by craft-prepress (no transparency left; RGB
-//! and ICC color converted into the output intent's CMYK; inks, overprint and live text kept),
-//! written by krilla as PDF 1.4, given the PDF/X-1a identification and output intent, then
-//! checked. Apps use [`flatten_x1a`] to flatten and finalize in one step, and [`check_pdfx1a`]
+//! PDF/X-1a: the PDF/X-4 print file flattened by craft-prepress (no transparency left; RGB and
+//! ICC color converted into the output intent's CMYK; inks, overprint and live text kept), then
+//! finalized and checked against either ISO 15930-1:2001 (PDF 1.3) or ISO 15930-4:2003 (PDF 1.4).
+//! Apps use [`flatten_x1a`] or [`flatten_x1a2001`] to export, and the matching check function
 //! to inspect an existing file.
 
 use std::collections::{HashMap, HashSet};
@@ -865,7 +865,7 @@ impl Scan {
 
 #[cfg(test)]
 mod review_regressions {
-    use super::{Layout, check_pdfx1a, finish_x1a};
+    use super::{Layout, check_pdfx1a, check_pdfx1a2001, finish_x1a};
     fn pdf(page_boxes: &str, info: &str, content: &[u8], extra: &[(&str, &str)]) -> Vec<u8> {
         let mut objects = vec![
             b"<< /Type /Catalog /Pages 2 0 R /OutputIntents [3 0 R] >>".to_vec(),
@@ -897,6 +897,19 @@ mod review_regressions {
 
     fn compliant_info() -> &'static str {
         "/GTS_PDFXVersion (PDF/X-1:2003) /GTS_PDFXConformance (PDF/X-1a:2003) /Trapped /False"
+    }
+
+    #[test]
+    fn pdfx1a_2001_requires_pdf_13_and_its_own_identification() {
+        let info = "/GTS_PDFXVersion (PDF/X-1:2001) /GTS_PDFXConformance (PDF/X-1a:2001) /Trapped /False";
+        let mut valid = pdf("/TrimBox [0 0 100 100]", info, b"", &[]);
+        valid[7] = b'3';
+        let issues = check_pdfx1a2001(&valid);
+        assert!(!issues.iter().any(|issue| issue.contains("PDF version")), "{issues:?}");
+        assert!(!issues.iter().any(|issue| issue.contains("doesn't name")), "{issues:?}");
+
+        valid[7] = b'4';
+        assert!(check_pdfx1a2001(&valid).iter().any(|issue| issue.contains("PDF version must be 1.3 or lower")));
     }
 
     #[test]
