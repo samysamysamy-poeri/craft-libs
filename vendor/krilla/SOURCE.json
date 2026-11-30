@@ -117,7 +117,7 @@
     {
       "path": "src/configure/version.rs",
       "upstream_sha256": "a5635080803f8efcfd04d803cb1c26162b21ef316e4b329f9892e33bf98ca378",
-      "sha256": "a5635080803f8efcfd04d803cb1c26162b21ef316e4b329f9892e33bf98ca378"
+      "sha256": "5276a219f865081b4c25644a77a63ef5530d5f614d6af3026eb0c9e8ad599bd6"
     },
     {
       "path": "src/content.rs",
