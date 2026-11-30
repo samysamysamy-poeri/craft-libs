@@ -219,6 +219,8 @@ pub fn flatten_document_with_limits_and_progress(
             configuration: pdf_write::configuration(opts.version, None)?,
             pdfx_version: opts.pdfx_version.clone(),
             pdfx_conformance: opts.pdfx_conformance.clone(),
+            // PDF 1.3 has no metadata streams; PDF/X-1a:2001 uses the Info dictionary markers.
+            xmp_metadata: first.settings.xmp_metadata && opts.version >= PdfVersion::Pdf14,
             ..first.settings.clone()
         };
         let mut writer = Writer::new(settings, metadata(&doc, &opts.producer));
