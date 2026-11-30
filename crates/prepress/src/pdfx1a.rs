@@ -15,17 +15,32 @@ use craft_pdf::write::backend::configure::PdfVersion;
 
 const MAX_DEPTH: usize = 16;
 
-/// `GTS_PDFXVersion` of PDF/X-1a:2003 (ISO 15930-4): the base level, PDF/X-1:2003.
-const VERSION: &str = "PDF/X-1:2003";
+/// The identification and PDF version required by one PDF/X-1a edition.
+#[derive(Clone, Copy)]
+struct X1aSpec {
+    version: &'static str,
+    conformance: &'static str,
+    max_pdf_minor: u8,
+}
 
-/// `GTS_PDFXConformance` of PDF/X-1a:2003 (ISO 15930-4): with [`VERSION`], it names the
-/// conformance level.
-const CONFORMANCE: &str = "PDF/X-1a:2003";
+const X1A_2003: X1aSpec = X1aSpec {
+    version: "PDF/X-1:2003",
+    conformance: "PDF/X-1a:2003",
+    max_pdf_minor: b'4',
+};
+const X1A_2001: X1aSpec = X1aSpec {
+    version: "PDF/X-1:2001",
+    conformance: "PDF/X-1a:2001",
+    max_pdf_minor: b'3',
+};
+
+const VERSION: &str = X1A_2003.version;
+const CONFORMANCE: &str = X1A_2003.conformance;
 
 /// `/RegistryName` of the ICC's registry of characterized printing conditions. An output intent
 /// naming one of them needs no `/DestOutputProfile` in PDF/X.
 const ICC_REGISTRY: &str = "http://www.color.org";
-const REGISTERED_CONDITIONS: &[&str] = &["FOGRA39"];
+const REGISTERED_CONDITIONS: &[&str] = &["FOGRA39", "CGATS21_CRPC1"];
 /// Largest classic cross-reference size accepted by the public finalizer. The rewritten table
 /// emits one entry per object number, so this is also an output-allocation bound.
 const MAX_XREF_SIZE: usize = 1 << 20;
@@ -44,13 +59,28 @@ pub struct PageGraphics {
 /// PDF 1.4 file, or when the result still has transparency or color outside DeviceCMYK,
 /// DeviceGray, Separation and DeviceN; other check findings become warnings.
 pub fn flatten_x1a(pdf: &[u8], dpi: f32, pages: &[PageGraphics]) -> Result<(Vec<u8>, Vec<String>), String> {
+    flatten_x1a_with_spec(pdf, dpi, pages, X1A_2003)
+}
+
+/// PDF/X-1a:2001: the same flattening pipeline, finalized and checked against ISO 15930-1:2001.
+pub fn flatten_x1a2001(pdf: &[u8], dpi: f32, pages: &[PageGraphics]) -> Result<(Vec<u8>, Vec<String>), String> {
+    flatten_x1a_with_spec(pdf, dpi, pages, X1A_2001)
+}
+
+fn flatten_x1a_with_spec(
+    pdf: &[u8],
+    dpi: f32,
+    pages: &[PageGraphics],
+    spec: X1aSpec,
+) -> Result<(Vec<u8>, Vec<String>), String> {
     let dpi = if dpi.is_finite() { dpi.clamp(36.0, 2400.0) } else { 300.0 };
     let opts = FlattenDocumentOptions {
         read: ReadOptions { raster_dpi: dpi, ..ReadOptions::default() },
         flatten: FlattenOptions { raster_dpi: dpi, ..FlattenOptions::default() },
         producer: "DesignCraft".into(),
-        version: PdfVersion::Pdf14,
-        pdfx_version: Some(VERSION.into()),
+        version: if spec.max_pdf_minor == b'3' { PdfVersion::Pdf13 } else { PdfVersion::Pdf14 },
+        pdfx_version: Some(spec.version.into()),
+        pdfx_conformance: Some(spec.conformance.into()),
         ..FlattenDocumentOptions::default()
     };
     let (bytes, report) = flatten_document(pdf, &opts).map_err(|e| format!("PDF/X-1a: the transparency flattener failed: {e}"))?;
@@ -76,8 +106,8 @@ pub fn flatten_x1a(pdf: &[u8], dpi: f32, pages: &[PageGraphics]) -> Result<(Vec<
         ));
     }
     let mut warnings = flatten_warnings(&report.totals, dpi);
-    let bytes = finish_x1a(&bytes)?;
-    let (fatal, other) = checks(&bytes);
+    let bytes = finish_x1a_with_spec(&bytes, spec)?;
+    let (fatal, other) = checks(&bytes, spec);
     if !fatal.is_empty() {
         return Err(format!("PDF/X-1a: after flattening, {}", fatal.join("; ")));
     }
@@ -110,27 +140,34 @@ pub fn flatten_warnings(t: &FlattenTotals, dpi: f32) -> Vec<String> {
 /// than Normal); only DeviceCMYK, DeviceGray, Separation and DeviceN (and Indexed and Pattern
 /// spaces over them), a spot's alternate space process; every font embedded.
 pub fn check_pdfx1a(pdf: &[u8]) -> Vec<String> {
-    let (mut issues, other) = checks(pdf);
+    let (mut issues, other) = checks(pdf, X1A_2003);
     issues.extend(other);
     issues
 }
 
-/// [`check_pdfx1a`]'s findings: transparency and color spaces first, then the rest.
-fn checks(pdf: &[u8]) -> (Vec<String>, Vec<String>) {
+/// Check an existing PDF/X-1a:2001 file.
+pub fn check_pdfx1a2001(pdf: &[u8]) -> Vec<String> {
+    let (mut issues, other) = checks(pdf, X1A_2001);
+    issues.extend(other);
+    issues
+}
+
+/// Findings: transparency and color spaces first, then the rest.
+fn checks(pdf: &[u8], spec: X1aSpec) -> (Vec<String>, Vec<String>) {
     let mut issues = Vec::new();
     let file = craft_pdf::syntax::Pdf::new(pdf.to_vec()).ok();
-    if !pdf.starts_with(b"%PDF-1.") || pdf.get(7).is_none_or(|v| *v > b'4') {
-        issues.push("the PDF version must be 1.4 or lower".into());
+    if !pdf.starts_with(b"%PDF-1.") || pdf.get(7).is_none_or(|v| *v > spec.max_pdf_minor) {
+        issues.push(format!("the PDF version must be 1.{} or lower", spec.max_pdf_minor - b'0'));
     }
     if file.as_ref().is_none_or(|f| pdfx_intents(f).is_empty()) {
         issues.push("no PDF/X output intent".into());
     }
     let info = |key: &[u8]| file.as_ref().and_then(|f| info_text(f, key));
-    if info(b"GTS_PDFXVersion").as_deref() != Some(VERSION) {
-        issues.push(format!("the document information doesn't name {VERSION}"));
+    if info(b"GTS_PDFXVersion").as_deref() != Some(spec.version) {
+        issues.push(format!("the document information doesn't name {}", spec.version));
     }
-    if info(b"GTS_PDFXConformance").as_deref() != Some(CONFORMANCE) {
-        issues.push(format!("the document information doesn't name the conformance level {CONFORMANCE}"));
+    if info(b"GTS_PDFXConformance").as_deref() != Some(spec.conformance) {
+        issues.push(format!("the document information doesn't name the conformance level {}", spec.conformance));
     }
     let trapped = file.as_ref().and_then(|f| f.info()).and_then(|info| info.get::<Name<'_>>(b"Trapped"));
     if !trapped.as_ref().is_some_and(|value| matches!(value.as_ref(), b"False" | b"True")) {
@@ -149,7 +186,7 @@ fn checks(pdf: &[u8]) -> (Vec<String>, Vec<String>) {
             }
         }
     }
-    let (content, fonts, scan_issues) = content(file.as_ref());
+    let (content, fonts, scan_issues) = content(file.as_ref(), spec);
     issues.extend(fonts);
     issues.extend(scan_issues);
     (content, issues)
@@ -157,11 +194,11 @@ fn checks(pdf: &[u8]) -> (Vec<String>, Vec<String>) {
 
 /// Transparency and color spaces, then the output intent and fonts, walked through every page's
 /// content and what it uses.
-fn content(file: Option<&craft_pdf::syntax::Pdf>) -> (Vec<String>, Vec<String>, Vec<String>) {
+fn content(file: Option<&craft_pdf::syntax::Pdf>, spec: X1aSpec) -> (Vec<String>, Vec<String>, Vec<String>) {
     let Some(file) = file else {
         return (vec!["the file couldn't be read to check its transparency and color spaces".into()], Vec::new(), Vec::new());
     };
-    let mut fonts = intent_issues(file);
+    let mut fonts = intent_issues(file, spec);
     let mut found: Vec<(String, Vec<usize>)> = Vec::new();
     let mut font_found: Vec<(String, Vec<usize>)> = Vec::new();
     let mut scan_found: Vec<(String, Vec<usize>)> = Vec::new();
@@ -262,7 +299,7 @@ fn info_text(file: &craft_pdf::syntax::Pdf, key: &[u8]) -> Option<String> {
 
 /// What PDF/X-1a finds wrong with the file's output intent: a CMYK profile, ICC v2 (PDF 1.4
 /// allows no later version), or none for a registered printing condition.
-fn intent_issues(file: &craft_pdf::syntax::Pdf) -> Vec<String> {
+fn intent_issues(file: &craft_pdf::syntax::Pdf, spec: X1aSpec) -> Vec<String> {
     let Some(oi) = pdfx_intents(file).into_iter().next() else { return Vec::new() };
     let mut issues = Vec::new();
     if oi.has_profile {
@@ -270,7 +307,7 @@ fn intent_issues(file: &craft_pdf::syntax::Pdf) -> Vec<String> {
             issues.push("the output intent has no CMYK destination profile".into());
         }
         if oi.major() != Some(2) {
-            issues.push(format!("the output intent's profile is {}, and PDF/X-1a (PDF 1.4) allows only ICC v2 profiles", oi.version()));
+            issues.push(format!("the output intent's profile is {}, and PDF/X-1a (PDF 1.{}) allows only ICC v2 profiles", oi.version(), spec.max_pdf_minor - b'0'));
         }
     } else if !oi.registered {
         issues
@@ -284,6 +321,11 @@ fn intent_issues(file: &craft_pdf::syntax::Pdf) -> Vec<String> {
 /// of a registered printing condition without `/DestOutputProfile` (its profile is left out of
 /// the file). An unregistered condition keeps its profile, which must then be ICC v2.
 pub fn finish_x1a(pdf: &[u8]) -> Result<Vec<u8>, String> {
+    finish_x1a_with_spec(pdf, X1A_2003)
+}
+
+/// Add the identification and registered-condition handling for the selected PDF/X-1a edition.
+fn finish_x1a_with_spec(pdf: &[u8], spec: X1aSpec) -> Result<Vec<u8>, String> {
     let unreadable = || "the flattened file couldn't be read to add the PDF/X-1a identification".to_string();
     let layout = Layout::read(pdf).ok_or_else(unreadable)?;
     let file = craft_pdf::syntax::Pdf::new(pdf.to_vec()).map_err(|_| unreadable())?;
@@ -291,7 +333,7 @@ pub fn finish_x1a(pdf: &[u8]) -> Result<Vec<u8>, String> {
     let info = file.info().and_then(|info| info.obj_id()).and_then(|id| usize::try_from(id.obj_number).ok()).ok_or_else(unreadable)?;
     let body = layout.body(pdf, info).ok_or_else(unreadable)?;
     let (head, close) = body.split_at_checked(rfind(body, b">>").ok_or_else(unreadable)?).ok_or_else(unreadable)?;
-    bodies.insert(info, [head, format!("/GTS_PDFXConformance({CONFORMANCE})").as_bytes(), close].concat());
+    bodies.insert(info, [head, format!("/GTS_PDFXConformance({})", spec.conformance).as_bytes(), close].concat());
     let xref = file.xref();
     if let Some(meta) = xref.get::<Dict<'_>>(xref.root_id()).and_then(|c| c.get_ref(b"Metadata")).and_then(|r| usize::try_from(r.obj_number).ok())
         && let Some(xmp) = layout.body(pdf, meta).and_then(xmp_with_conformance)
@@ -306,9 +348,10 @@ pub fn finish_x1a(pdf: &[u8]) -> Result<Vec<u8>, String> {
         if !oi.registered {
             if oi.major() != Some(2) {
                 return Err(format!(
-                    "the output intent's profile `{}` is {}, and PDF/X-1a (PDF 1.4) allows only ICC v2 profiles: choose a CMYK working space with an ICC v2 profile, or Coated FOGRA39",
+                    "the output intent's profile `{}` is {}, and PDF/X-1a (PDF 1.{}) allows only ICC v2 profiles: choose a CMYK working space with an ICC v2 profile, or a registered printing condition",
                     oi.name,
-                    oi.version()
+                    oi.version(),
+                    spec.max_pdf_minor - b'0'
                 ));
             }
             continue;
@@ -361,8 +404,9 @@ fn xmp_with_conformance(body: &[u8]) -> Option<Vec<u8>> {
         return None;
     }
     let ids = format!(
-        "<rdf:Description rdf:about=\"\" xmlns:pdfx=\"http://ns.adobe.com/pdfx/1.3/\"><pdfx:GTS_PDFXVersion>{VERSION}</pdfx:GTS_PDFXVersion>\
-         <pdfx:GTS_PDFXConformance>{CONFORMANCE}</pdfx:GTS_PDFXConformance></rdf:Description>"
+        "<rdf:Description rdf:about=\"\" xmlns:pdfx=\"http://ns.adobe.com/pdfx/1.3/\"><pdfx:GTS_PDFXVersion>{}</pdfx:GTS_PDFXVersion>\
+         <pdfx:GTS_PDFXConformance>{}</pdfx:GTS_PDFXConformance></rdf:Description>"
+        , spec.version, spec.conformance
     );
     let xml = xml.replacen("</rdf:RDF>", &format!("{ids}</rdf:RDF>"), 1);
     let i = dict.find("/Length")?;
