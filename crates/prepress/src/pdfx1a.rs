@@ -336,7 +336,7 @@ fn finish_x1a_with_spec(pdf: &[u8], spec: X1aSpec) -> Result<Vec<u8>, String> {
     bodies.insert(info, [head, format!("/GTS_PDFXConformance({})", spec.conformance).as_bytes(), close].concat());
     let xref = file.xref();
     if let Some(meta) = xref.get::<Dict<'_>>(xref.root_id()).and_then(|c| c.get_ref(b"Metadata")).and_then(|r| usize::try_from(r.obj_number).ok())
-        && let Some(xmp) = layout.body(pdf, meta).and_then(xmp_with_conformance)
+        && let Some(xmp) = layout.body(pdf, meta).and_then(|body| xmp_with_conformance(body, spec))
     {
         bodies.insert(meta, xmp);
     }
@@ -393,7 +393,7 @@ fn references(pdf: &[u8], n: usize) -> usize {
 /// The body of an uncompressed XMP metadata stream object with the Adobe `pdfx` properties of
 /// the identification (`GTS_PDFXVersion`, `GTS_PDFXConformance`) added and its `/Length` updated;
 /// `None` when the stream is filtered or isn't XMP.
-fn xmp_with_conformance(body: &[u8]) -> Option<Vec<u8>> {
+fn xmp_with_conformance(body: &[u8], spec: X1aSpec) -> Option<Vec<u8>> {
     let s0 = find(body, b"stream", 0)?;
     let dict = String::from_utf8_lossy(body.get(..s0)?).to_string();
     let s0 = s0 + b"stream".len();
